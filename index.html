@@ -15,7 +15,7 @@
     video { width: 100%; height: 100%; object-fit: cover; }
     
     /* Приціл ROI (45x45px) */
-    .roi-target { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 45px; height: 45px; border: 2px stroke #ef4444; border-radius: 6px; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.5); pointer-events: none; transition: border-color 0.1s; }
+    .roi-target { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 45px; height: 45px; border: 2px solid #ef4444; border-radius: 6px; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.5); pointer-events: none; transition: border-color 0.1s; }
     .roi-target.active { border-color: #22c55e; box-shadow: 0 0 16px #22c55e, 0 0 0 9999px rgba(0, 0, 0, 0.5); }
     
     .controls { width: 100%; display: flex; flex-direction: column; gap: 12px; }
@@ -76,7 +76,7 @@
         <button type="button" class="btn-preset" onclick="setImp(3200, this)">3200</button>
         <button type="button" class="btn-preset active" onclick="setImp(6400, this)">6400</button>
       </div>
-      <input type="number" id="imp-constant" class="imp-input" value="6400">
+      <input type="number" id="imp-constant" class="imp-input" value="6400" min="1" inputmode="numeric">
     </div>
 
     <!-- Експозиція -->
@@ -131,9 +131,11 @@
     const exposureInput = document.getElementById('exposure-input');
     const exposureVal = document.getElementById('exposure-val');
 
+    const SAMPLE_SIZE = 45;
     let isTracking = false;
     let lastFlashTime = 0;
-    let baseLuminance = 0;
+    let baseLuminance = null;
+    let warmupFrames = 8;
     let isLedOn = false;
     let flashCount = 0;
     let videoTrack = null;
@@ -142,11 +144,22 @@
       thresholdVal.innerText = `${e.target.value}%`;
     });
 
+    function syncPresetButtons(val) {
+      const numericVal = parseFloat(val);
+      document.querySelectorAll('.btn-preset').forEach(b => {
+        b.classList.toggle('active', parseFloat(b.textContent) === numericVal);
+      });
+    }
+
     function setImp(val, btn) {
       impConstantInput.value = val;
       document.querySelectorAll('.btn-preset').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
     }
+
+    impConstantInput.addEventListener('input', (e) => {
+      syncPresetButtons(e.target.value);
+    });
 
     startBtn.addEventListener('click', async () => {
       const constraints = {
@@ -173,8 +186,12 @@
         setupExposureControl();
 
         video.onloadedmetadata = () => {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
+          canvas.width = SAMPLE_SIZE;
+          canvas.height = SAMPLE_SIZE;
+          baseLuminance = null;
+          warmupFrames = 8;
+          isLedOn = false;
+          roi.classList.remove('active');
           isTracking = true;
           requestAnimationFrame(processFrame);
         };
@@ -226,6 +243,10 @@
     resetBtn.addEventListener('click', () => {
       flashCount = 0;
       lastFlashTime = 0;
+      isLedOn = false;
+      baseLuminance = null;
+      warmupFrames = 8;
+      roi.classList.remove('active');
       powerVal.innerText = '0 Вт';
       intervalVal.innerText = '0.00 с';
     });
@@ -233,25 +254,51 @@
     function processFrame() {
       if (!isTracking) return;
 
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (!vw || !vh) {
+        requestAnimationFrame(processFrame);
+        return;
+      }
 
-      const roiSize = 45;
-      const startX = (canvas.width - roiSize) / 2;
-      const startY = (canvas.height - roiSize) / 2;
+      // Точно переносимо центральний квадрат .roi-target на реальні пікселі відео з урахуванням object-fit: cover
+      const videoRect = video.getBoundingClientRect();
+      const roiRect = roi.getBoundingClientRect();
+      const scale = Math.max(videoRect.width / vw, videoRect.height / vh);
+      const sSize = scale > 0
+        ? Math.max(1, Math.min(vw, vh, Math.round((roiRect.width || SAMPLE_SIZE) / scale)))
+        : Math.min(vw, vh, SAMPLE_SIZE);
+      const sx = Math.max(0, Math.floor((vw - sSize) / 2));
+      const sy = Math.max(0, Math.floor((vh - sSize) / 2));
 
-      const frameData = ctx.getImageData(startX, startY, roiSize, roiSize).data;
-      
+      ctx.drawImage(video, sx, sy, sSize, sSize, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+      const frameData = ctx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data;
+
       let totalLuminance = 0;
       const pixelCount = frameData.length / 4;
 
       for (let i = 0; i < frameData.length; i += 4) {
         const r = frameData[i];
         const g = frameData[i + 1];
-        const b = frameData[i + 2];
         totalLuminance += (0.5 * r + 0.5 * g);
       }
 
       const currentLuminance = totalLuminance / pixelCount;
+
+      // Калібруємо базову яскравість на перших кадрах, щоб уникнути хибного спалаху #1
+      if (baseLuminance === null) {
+        baseLuminance = currentLuminance;
+        warmupFrames--;
+        requestAnimationFrame(processFrame);
+        return;
+      }
+
+      if (warmupFrames > 0) {
+        baseLuminance = baseLuminance * 0.7 + currentLuminance * 0.3;
+        warmupFrames--;
+        requestAnimationFrame(processFrame);
+        return;
+      }
 
       if (!isLedOn) {
         baseLuminance = baseLuminance * 0.92 + currentLuminance * 0.08;
@@ -259,12 +306,13 @@
 
       const thresholdPercentage = parseFloat(thresholdInput.value) / 100;
       const triggerThreshold = baseLuminance * (1 + thresholdPercentage) + 8;
+      const releaseThreshold = baseLuminance * (1 + thresholdPercentage * 0.5) + 4;
 
       if (currentLuminance > triggerThreshold && !isLedOn) {
         isLedOn = true;
         roi.classList.add('active');
         handleFlash();
-      } else if (currentLuminance < triggerThreshold && isLedOn) {
+      } else if (currentLuminance < releaseThreshold && isLedOn) {
         isLedOn = false;
         roi.classList.remove('active');
       }
@@ -278,8 +326,10 @@
 
       if (lastFlashTime > 0) {
         const deltaSeconds = (now - lastFlashTime) / 1000;
-        const impConstant = parseFloat(impConstantInput.value) || 6400;
+        const parsedImp = parseFloat(impConstantInput.value);
+        const impConstant = Number.isFinite(parsedImp) && parsedImp > 0 ? parsedImp : 6400;
 
+        // 1 кВт·год = 3600 кВт·с, тому потужність (кВт) = 3600 / (Imp/кВт·год * інтервал_у_секундах)
         const powerkW = 3600 / (impConstant * deltaSeconds);
         const powerW = powerkW * 1000;
 
